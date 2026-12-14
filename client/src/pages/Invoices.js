@@ -17,11 +17,11 @@ import BulkEditInvoiceDatesModal from '../modals/BulkEditInvoiceDatesModal'; // 
 import BulkInvoiceDocument from '../components/BulkInvoiceDocument'; // Import BulkInvoiceDocument
 import BulkInvoiceDocumentOld from '../components/BulkInvoiceDocumentOld'; // Starý formát faktúry (2025, bez QR kódu)
 import { pdf } from '@react-pdf/renderer'; // Import the pdf function
-import * as XLSX from 'xlsx'; // Import xlsx for Excel export
 import QRCode from 'qrcode'; // Import QRCode library
 import { encode, PaymentOptions, CurrencyCode } from 'bysquare'; // Import BySquare library
 import { getResidentialCompanyById } from '../services/companyService';
 import { exportInvoicesToExcel } from '../utils/exportInvoicesToExcel';
+import { exportPayoutSheetsToExcel } from '../utils/exportPayoutSheetToExcel';
 import { textContains } from '../utils/textUtils';
 import { 
   getInvoices, 
@@ -685,8 +685,8 @@ const Invoices = () => {
         invoicesByCompany[companyId].invoices.push(invoice);
       }
 
-      // Vytvorenie workbooku
-      const workbook = XLSX.utils.book_new();
+      // Hárky pre export – jeden na firmu
+      const sheets = [];
 
       // Pre každú firmu vytvoríme sheet
       for (const companyId of Object.keys(invoicesByCompany)) {
@@ -760,15 +760,8 @@ const Invoices = () => {
         // Vytvoriť hlavný názov: "Názov firmy mesiac/rok"
         const headerTitle = month && year ? `${companyName} ${month}/${year}` : companyName;
 
-        // Pripraviť dáta pre Excel
-        const excelData = [];
-        
-        // Hlavička
-        excelData.push([headerTitle]);
-        excelData.push([]); // Prázdny riadok
-        
-        // Hlavička tabuľky
-        excelData.push(['Č. faktúry', '', 'Suma', 'Vyplatené']);
+        // Skupiny (správcovia) s riadkami faktúr – vzhľad hárku rieši utils/exportPayoutSheetToExcel
+        const groups = [];
         
         // Zoskupiť faktúry podľa id_residential_company (nie podľa názvu)
         const invoicesByResidential = {};
@@ -794,17 +787,14 @@ const Invoices = () => {
 
         // Poradie skupín = poradie prvého výskytu (podľa čísla faktúry)
         const residentialGroupKeys = Object.keys(invoicesByResidential);
-        let isFirstGroup = true;
 
         for (const groupKey of residentialGroupKeys) {
           const group = invoicesByResidential[groupKey];
           const groupInvoices = [...group.invoices];
           groupInvoices.sort((a, b) => getInvoiceSortKey(a) - getInvoiceSortKey(b));
 
-          if (!isFirstGroup) excelData.push([]);
-          isFirstGroup = false;
-
-          excelData.push(['', group.residentialName, '', '']);
+          const rows = [];
+          groups.push({ name: group.residentialName, rows });
 
           // Pridať faktúry pre túto residential company (už zoradené podľa čísla)
           for (const invoice of groupInvoices) {
@@ -830,78 +820,11 @@ const Invoices = () => {
             // Použiť invoice_name namiesto residential_company_name
             const invoiceName = invoice.invoice_name || '';
 
-            excelData.push([
-              invoiceNumber,
-              invoiceName,
-              totalPrice.toFixed(2),
-              '' // Vyplatené - prázdne
-            ]);
+            rows.push({ number: invoiceNumber, name: invoiceName, amount: totalPrice });
           }
         }
         
-        // Vytvoriť worksheet
-        const worksheet = XLSX.utils.aoa_to_sheet(excelData);
-
-        // Zlúčiť všetky 4 bunky v prvom riadku (názov firmy + mesiac/rok)
-        worksheet['!merges'] = worksheet['!merges'] || [];
-        worksheet['!merges'].push({ s: { r: 0, c: 0 }, e: { r: 0, c: 3 } });
-
-        // Nastaviť šírku stĺpcov
-        worksheet['!cols'] = [
-          { wch: 12 }, // Č. faktúry
-          { wch: 40 }, // Popis/Rezidenčná firma
-          { wch: 12 }, // Suma
-          { wch: 12 }, // Vyplatené
-        ];
-
-        // Formátovanie hlavičky (prvý riadok) – názov firmy + mesiac veľký, hrubý, na stred
-        if (worksheet['A1']) {
-          worksheet['A1'].s = {
-            font: { bold: true, sz: 18 },
-            alignment: { horizontal: 'center', vertical: 'center' }
-          };
-        }
-        
-        // Formátovanie hlavičky tabuľky (tretí riadok)
-        const headerRow = 3;
-        ['A', 'B', 'C', 'D'].forEach(col => {
-          const cell = `${col}${headerRow}`;
-          if (worksheet[cell]) {
-            worksheet[cell].s = {
-              font: { bold: true },
-              alignment: { horizontal: 'center' }
-            };
-          }
-        });
-        
-        // Formátovanie názvov residential companies (tučné a väčšie)
-        let currentRow = headerRow + 1;
-        for (let i = 0; i < residentialGroupKeys.length; i++) {
-          const group = invoicesByResidential[residentialGroupKeys[i]];
-          if (i > 0) currentRow++;
-          currentRow++;
-          const nameCell = `B${currentRow}`;
-          if (worksheet[nameCell]) {
-            worksheet[nameCell].s = {
-              font: { bold: true, sz: 14 },
-              alignment: { horizontal: 'left' }
-            };
-          }
-          currentRow += group.invoices.length;
-        }
-        
-        // Formátovanie stĺpca Suma (číselný formát)
-        const dataStartRow = 4; // Začiatok dát (po hlavičkách)
-        for (let row = dataStartRow; row <= excelData.length; row++) {
-          const cell = `C${row}`;
-          if (worksheet[cell]) {
-            worksheet[cell].z = '#,##0.00';
-          }
-        }
-        
-        // Pridať sheet do workbooku (názov sheetu je obmedzený na 31 znakov)
-        const sheetName = companyName.length > 31 ? companyName.substring(0, 31) : companyName;
-        XLSX.utils.book_append_sheet(workbook, worksheet, sheetName);
+        sheets.push({ name: companyName, title: headerTitle, groups });
       }
 
       // Exportovať do Excelu
@@ -969,7 +892,7 @@ const Invoices = () => {
           : `${sanitizedCompanyNames}.xlsx`;
       }
       
-      XLSX.writeFile(workbook, fileName);
+      await exportPayoutSheetsToExcel(sheets, fileName);
       
       toast.success(`Excel úspešne exportovaný (${Object.keys(invoicesByCompany).length} firiem)`);
       setShowBulkActions(false);
